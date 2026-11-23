@@ -1,6 +1,10 @@
 name: 'Build code and Sonar Analyze'
 description: 'Build code and Sonar Analyze'
 inputs:
+  java-version:
+    description: 'Java version for the build'
+    required: false
+    default: '21'
   sonar_organization:
     description: 'Sonar Organization'
     required: true
@@ -25,7 +29,7 @@ runs:
       uses: actions/setup-java@v5
       with:
         distribution: 'temurin'
-        java-version: '21'
+        java-version: ${{ inputs.java-version }}
         cache: maven
     - name: Cache SonarCloud packages
       uses: actions/cache@v5

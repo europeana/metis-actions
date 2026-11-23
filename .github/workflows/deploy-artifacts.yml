@@ -2,6 +2,11 @@ name: DEPLOY ARTIFACTS
 
 on:
   workflow_call:
+    inputs:
+      java-version:
+        description: 'Java version for artifact deployment'
+        type: string
+        default: '21'
     secrets:
       ARTIFACTORY_USERNAME:
         required: true
@@ -26,7 +31,7 @@ jobs:
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: ${{ inputs.java-version }}
           cache: maven
       - name: Prepare Settings Deploy
         run: >
