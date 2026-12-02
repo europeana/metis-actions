@@ -75,8 +75,8 @@ jobs:
           fi
 
           source_sha=$(git rev-parse HEAD)
-          target_sha=$(git rev-parse --verify "refs/remotes/origin/$TARGET_BRANCH^{commit}")
-          if ! git merge-base --is-ancestor "$target_sha" "$source_sha"; then
+          previous_target_sha=$(git rev-parse --verify "refs/remotes/origin/$TARGET_BRANCH^{commit}")
+          if ! git merge-base --is-ancestor "$previous_target_sha" "$source_sha"; then
             echo "::error::Merge $TARGET_BRANCH into $SOURCE_BRANCH with a merge commit before releasing. Keep the source branch's Maven snapshot version when resolving POM conflicts."
             exit 1
           fi
@@ -100,9 +100,9 @@ jobs:
           fi
 
           {
-            echo "source-sha=$source_sha"
-            echo "target-sha=$target_sha"
-            echo "release-sha=$release_sha"
+            echo "source_sha=$source_sha"
+            echo "previous_target_sha=$previous_target_sha"
+            echo "release_sha=$release_sha"
             echo "hotfix=$hotfix"
           } >> "$GITHUB_OUTPUT"
 
@@ -111,9 +111,9 @@ jobs:
           SOURCE_BRANCH: ${{ inputs.commit-hash-branch }}
           TARGET_BRANCH: ${{ inputs.target-merge-branch }}
           RELEASE_VERSION: ${{ inputs.release-version }}
-          SOURCE_SHA: ${{ steps.prepare.outputs.source-sha }}
-          TARGET_SHA: ${{ steps.prepare.outputs.target-sha }}
-          RELEASE_SHA: ${{ steps.prepare.outputs.release-sha }}
+          SOURCE_SHA: ${{ steps.prepare.outputs.source_sha }}
+          PREVIOUS_TARGET_SHA: ${{ steps.prepare.outputs.previous_target_sha }}
+          RELEASE_SHA: ${{ steps.prepare.outputs.release_sha }}
         run: |
           source_ref="refs/heads/$SOURCE_BRANCH"
           target_ref="refs/heads/$TARGET_BRANCH"
@@ -123,7 +123,7 @@ jobs:
           # Publish the refs together and reject changes made since checkout.
           git push --atomic \
             --force-with-lease="$source_ref:$SOURCE_SHA" \
-            --force-with-lease="$target_ref:$TARGET_SHA" \
+            --force-with-lease="$target_ref:$PREVIOUS_TARGET_SHA" \
             --force-with-lease="$release_ref:" \
             --force-with-lease="$tag_ref:" \
             origin \
@@ -132,11 +132,30 @@ jobs:
             "$RELEASE_SHA:$release_ref" \
             "$tag_ref:$tag_ref"
 
-      - name: Generate changelog between last two release tags (v*)
+      - name: Generate changelog for this release
+        shell: bash
+        env:
+          PREVIOUS_TARGET_SHA: ${{ steps.prepare.outputs.previous_target_sha }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
         run: |
-          VERSIONS_RANGE=`git tag --sort=-creatordate  | head -2 | tail -1`..`git tag --sort=-creatordate | head -1`
-          echo "VERSIONS_RANGE: ${VERSIONS_RANGE}"
-          git log --pretty="%s" ${VERSIONS_RANGE} > changelog.txt
+          release_tag="v$RELEASE_VERSION"
+          release_tag_pattern='^v[0-9]+(\.[0-9]+)*$'
+          release_tag_matches=()
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ $release_tag_pattern ]]; then
+              release_tag_matches+=(--match "$tag")
+            fi
+          done < <(git tag --merged "$PREVIOUS_TARGET_SHA")
+
+          revision="refs/tags/$release_tag"
+          if (( ${#release_tag_matches[@]} > 0 )); then
+            previous_tag=$(git describe --tags --abbrev=0 "${release_tag_matches[@]}" "$PREVIOUS_TARGET_SHA")
+            revision="refs/tags/$previous_tag..$revision"
+          fi
+
+          echo "Changelog revision: $revision"
+          git log --no-merges --format=%s "$revision" |
+            sed -E '/^Set release version [0-9]+(\.[0-9]+)*$/d; /^Set new snapshot version .+-SNAPSHOT$/d' > changelog.txt
 
       - name: Curate changelog to releaselog
         run: |
