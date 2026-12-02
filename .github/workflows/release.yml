@@ -12,12 +12,12 @@ on:
         required: true
         type: string
       commit-hash-branch:
-        description: 'The commit hash or branch to use as a base for the merge and release(default: develop)'
+        description: 'The source branch to release and advance to the next snapshot (default: develop)'
         required: false
         default: develop
         type: string
       target-merge-branch:
-        description: 'The target branch to merge to. This gives an option for newer repos that use main instead of master.(default: master)'
+        description: 'The release branch to fast-forward to the release commit (default: master)'
         required: false
         default: master
         type: string
@@ -29,59 +29,90 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code (source)
+      - name: Checkout source branch
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           # USE PERSONAL ACCESS TOKEN instead of the default to allow triggering CI workflow
           token: ${{ secrets.METIS_PERSONAL_ACCESS_TOKEN }}
-          ref: ${{ inputs.commit-hash-branch }}
+          ref: refs/heads/${{ inputs.commit-hash-branch }}
 
       - name: Setup git config
         run: |
           git config --local user.name 'github-actions[bot]'
           git config --local user.email 'github-actions[bot]@users.noreply.github.com'
 
-      - name: Create release branch(If the branch already exists it will be deleted)
+      - name: Prepare release and next snapshot
+        id: prepare
+        env:
+          SOURCE_BRANCH: ${{ inputs.commit-hash-branch }}
+          TARGET_BRANCH: ${{ inputs.target-merge-branch }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          SNAPSHOT_VERSION: ${{ inputs.new-snapshot-version }}
         run: |
-          RELEASE_BRANCH="release/v${{ inputs.release-version }}"
-    
-          # If the branch exists locally, delete it
-          if git show-ref --verify --quiet refs/heads/$RELEASE_BRANCH; then
-            echo "Deleting existing local branch $RELEASE_BRANCH"
-            git branch -D $RELEASE_BRANCH
+          if [[ "$SOURCE_BRANCH" == "$TARGET_BRANCH" ]]; then
+            echo "::error::The release source and target must be different branches."
+            exit 1
           fi
-      
-          # If the branch exists remotely, delete it
-          if git ls-remote --exit-code --heads origin $RELEASE_BRANCH >/dev/null 2>&1; then
-            echo "Deleting existing remote branch $RELEASE_BRANCH"
-            git push origin --delete $RELEASE_BRANCH
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ || "$SNAPSHOT_VERSION" != *-SNAPSHOT ]]; then
+            echo "::error::Use a numeric release version and a next version ending in -SNAPSHOT."
+            exit 1
           fi
-      
-          # Create fresh release branch from the specified base
-          git checkout -b $RELEASE_BRANCH
 
-      - name: Update versions on poms(release) and commit(If the version is the same with what is already in the pom the build will fail)
+          source_sha=$(git rev-parse HEAD)
+          target_sha=$(git rev-parse --verify "refs/remotes/origin/$TARGET_BRANCH^{commit}")
+          if ! git merge-base --is-ancestor "$target_sha" "$source_sha"; then
+            echo "::error::Merge $TARGET_BRANCH into $SOURCE_BRANCH with a merge commit before releasing. Keep the source branch's Maven snapshot version when resolving POM conflicts."
+            exit 1
+          fi
+
+          release_tag="v$RELEASE_VERSION"
+          if git show-ref --verify --quiet "refs/tags/$release_tag"; then
+            echo "::error::Tag $release_tag already exists."
+            exit 1
+          fi
+
+          mvn versions:set "-DnewVersion=$RELEASE_VERSION" -DgenerateBackupPoms=false --quiet
+          git add -u -- ':(glob)**/pom.xml'
+          git commit -m "Set release version $RELEASE_VERSION"
+          release_sha=$(git rev-parse HEAD)
+          git tag "$release_tag" "$release_sha"
+
+          mvn versions:set "-DnewVersion=$SNAPSHOT_VERSION" -DgenerateBackupPoms=false --quiet
+          git add -u -- ':(glob)**/pom.xml'
+          git commit -m "Set new snapshot version $SNAPSHOT_VERSION"
+
+          {
+            echo "source-sha=$source_sha"
+            echo "target-sha=$target_sha"
+            echo "release-sha=$release_sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Push release refs and next snapshot
+        env:
+          SOURCE_BRANCH: ${{ inputs.commit-hash-branch }}
+          TARGET_BRANCH: ${{ inputs.target-merge-branch }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          SOURCE_SHA: ${{ steps.prepare.outputs.source-sha }}
+          TARGET_SHA: ${{ steps.prepare.outputs.target-sha }}
+          RELEASE_SHA: ${{ steps.prepare.outputs.release-sha }}
         run: |
-          mvn versions:set -DnewVersion=${{ github.event.inputs.release-version }} -DgenerateBackupPoms=false --quiet
-          find . -name 'pom.xml' | xargs git add
-          git commit -m "Set release version ${{ github.event.inputs.release-version }}"
+          source_ref="refs/heads/$SOURCE_BRANCH"
+          target_ref="refs/heads/$TARGET_BRANCH"
+          tag_ref="refs/tags/v$RELEASE_VERSION"
+          release_ref="refs/heads/release/v$RELEASE_VERSION"
 
-      - name: Push release branch
-        run: git push -u origin release/v${{ inputs.release-version }}
-
-      - name: Checkout Master and merge reference with default commit message
-        # --strategy-option theirs is added for the case where the version is updated on both branches(could potentially be removed in the future)
-        run: |
-          git checkout ${{ inputs.target-merge-branch }}
-          git merge release/v${{ inputs.release-version }} --strategy-option theirs --no-edit
-          git push
-
-      - name: Tag commit with provided version and push
-        run: |
-          git tag v${{ inputs.release-version }}
-          git push
-          git push origin v${{ inputs.release-version }}
+          # Publish the refs together and reject changes made since checkout.
+          git push --atomic \
+            --force-with-lease="$source_ref:$SOURCE_SHA" \
+            --force-with-lease="$target_ref:$TARGET_SHA" \
+            --force-with-lease="$release_ref:" \
+            --force-with-lease="$tag_ref:" \
+            origin \
+            "HEAD:$source_ref" \
+            "$RELEASE_SHA:$target_ref" \
+            "$RELEASE_SHA:$release_ref" \
+            "$tag_ref:$tag_ref"
 
       - name: Generate changelog between last two release tags (v*)
         run: |
@@ -126,23 +157,3 @@ jobs:
           bodyFile: "releaselog.txt"
           tag: v${{ inputs.release-version }}
           draft: true
-
-      - name: Checkout reference
-        run: git checkout ${{ inputs.commit-hash-branch }}
-
-      - name: Update versions on poms(reference) and commit. If it is the same version as the current version, it will skip the commit.
-        run: |
-          CURRENT_VERSION=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
-          echo "Current version is $CURRENT_VERSION"
-          echo "Target snapshot version is ${{ inputs.new-snapshot-version }}"
-          
-          if [ "$CURRENT_VERSION" != "${{ inputs.new-snapshot-version }}" ]; then
-            mvn versions:set -DnewVersion=${{ inputs.new-snapshot-version }} -DgenerateBackupPoms=false --quiet
-            find . -name 'pom.xml' | xargs git add
-            git commit -m "Set new snapshot version ${{ inputs.new-snapshot-version }}"
-          else
-            echo "Version already at $CURRENT_VERSION, skipping snapshot update"
-          fi
-
-      - name: Push updated reference
-        run: git push origin ${{ inputs.commit-hash-branch }}
