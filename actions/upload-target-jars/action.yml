@@ -9,4 +9,3 @@ runs:
       with:
         name: target-jars
         path: ./**/target/*.jar
-        retention-days: 1
