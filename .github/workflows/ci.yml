@@ -24,11 +24,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
       - name: Build code and Sonar Analyze
-        uses: europeana/metis-actions/actions/build-analyze@main
+        uses: europeana/metis-actions/actions/build-analyze@7e55b5a8f3b767215ffc55d67ff2dfdcd657d651
         with:
           java-version: ${{ inputs.java-version }}
           sonar_organization: ${{ inputs.sonar_organization }}
@@ -36,4 +36,4 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           sonar_token: ${{ secrets.SONAR_TOKEN }}
       - name: Upload all jars to target-jars
-        uses: europeana/metis-actions/actions/upload-target-jars@ff42645eaca64a32d5828825b016c779d3285c23
+        uses: europeana/metis-actions/actions/upload-target-jars@7e55b5a8f3b767215ffc55d67ff2dfdcd657d651
