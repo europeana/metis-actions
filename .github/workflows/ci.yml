@@ -36,7 +36,4 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           sonar_token: ${{ secrets.SONAR_TOKEN }}
       - name: Upload all jars to target-jars
-        uses: actions/upload-artifact@v6
-        with:
-          name: target-jars
-          path: ./**/target/*.jar
+        uses: europeana/metis-actions/actions/upload-target-jars@ff42645eaca64a32d5828825b016c779d3285c23
