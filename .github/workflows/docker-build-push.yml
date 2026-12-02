@@ -25,11 +25,8 @@ jobs:
   docker-build-push:
     runs-on: ubuntu-latest
     env:
-      ORGANIZATION: ${{ inputs.docker-organization }}
-      IMAGE_NAME: ${{ inputs.docker-image-name }}
+      IMAGE: ${{ inputs.docker-organization }}/${{ inputs.docker-image-name }}
       PROJECT_PATH: ${{ inputs.project-path }}
-      DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
-      DOCKER_HUB_PASSWORD: ${{ secrets.DOCKER_HUB_PASSWORD }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -38,33 +35,51 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: target-jars
-      - name: Set dynamic environment variables for docker image tags
+      - name: Determine Docker tags
         run: |
-          echo "GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD | sed 's/[^a-zA-Z0-9]/-/g')" >> $GITHUB_ENV
-          echo "GIT_REVISION=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
-          echo "GIT_TAG=$(git describe --exact-match --tags HEAD)" >> $GITHUB_ENV
-          echo "PROJECT_VERSION=$(mvn help:evaluate -Dexpression=project.version --quiet -DforceStdout)" >> $GITHUB_ENV
-      - name: Build Docker Image with tags
-        run: |
-          set -x
-          docker build  \
-          --tag ${ORGANIZATION}/${IMAGE_NAME}:${PROJECT_VERSION} \
-          --tag ${ORGANIZATION}/${IMAGE_NAME}:${GIT_BRANCH} \
-          --tag ${ORGANIZATION}/${IMAGE_NAME}:${GIT_REVISION} \
-          --file ${PROJECT_PATH}/Dockerfile ${PROJECT_PATH}
-          if [ ! -z "${GIT_TAG}" ]; then
-            docker tag ${ORGANIZATION}/${IMAGE_NAME}:${PROJECT_VERSION} ${ORGANIZATION}/${IMAGE_NAME}:${GIT_TAG}
+          release_tag_pattern='^v[0-9]+(\.[0-9]+)*$'
+          image_tags=("$(git rev-parse --short HEAD)")
+
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ $release_tag_pattern ]]; then
+            project_version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+            if [[ "$GITHUB_REF_NAME" != "v$project_version" ]]; then
+              echo "::error::Release tag and Maven project version do not match."
+              exit 1
+            fi
+            image_tags+=("$GITHUB_REF_NAME")
+          elif [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            branch_tag=$(printf '%s' "$GITHUB_REF_NAME" | sed 's/[^a-zA-Z0-9]/-/g')
+            # Keep version-shaped tags reserved for releases.
+            if [[ ! "$branch_tag" =~ $release_tag_pattern ]]; then
+              image_tags+=("$branch_tag")
+            fi
+            if [[ "$GITHUB_REF_NAME" == develop ]]; then
+              project_version=$(mvn help:evaluate -Dexpression=project.version -q -DforceStdout)
+              if [[ "$project_version" == *-SNAPSHOT ]]; then
+                image_tags+=("$project_version")
+              fi
+            fi
           fi
-          set +x
-      - name: Docker Login
-        run: echo "${DOCKER_HUB_PASSWORD}" | docker login --username ${DOCKER_HUB_USERNAME} --password-stdin
-      - name: Docker Push
+
+          {
+            echo 'IMAGE_TAGS<<EOF'
+            printf '%s\n' "${image_tags[@]}"
+            echo 'EOF'
+          } >> "$GITHUB_ENV"
+      - name: Build Docker image
         run: |
-          set -x
-          docker push ${ORGANIZATION}/${IMAGE_NAME}:${PROJECT_VERSION}
-          docker push ${ORGANIZATION}/${IMAGE_NAME}:${GIT_BRANCH}
-          docker push ${ORGANIZATION}/${IMAGE_NAME}:${GIT_REVISION}
-          if [ ! -z "${GIT_TAG}" ]; then
-            docker push ${ORGANIZATION}/${IMAGE_NAME}:${GIT_TAG}
-          fi
-          set +x
+          tag_options=()
+          while IFS= read -r tag; do
+            tag_options+=(--tag "$IMAGE:$tag")
+          done <<< "$IMAGE_TAGS"
+          docker build "${tag_options[@]}" --file "$PROJECT_PATH/Dockerfile" "$PROJECT_PATH"
+      - name: Log in to Docker Hub
+        env:
+          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          DOCKER_HUB_PASSWORD: ${{ secrets.DOCKER_HUB_PASSWORD }}
+        run: printf '%s' "$DOCKER_HUB_PASSWORD" | docker login --username "$DOCKER_HUB_USERNAME" --password-stdin
+      - name: Push Docker image
+        run: |
+          while IFS= read -r tag; do
+            docker push "$IMAGE:$tag"
+          done <<< "$IMAGE_TAGS"
