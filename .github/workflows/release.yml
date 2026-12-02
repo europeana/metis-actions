@@ -8,11 +8,11 @@ on:
         required: true
         type: string
       new-snapshot-version:
-        description: 'The version of the intended new snapshot'
-        required: true
+        description: 'The next snapshot version for a regular release otherwise leave empty for a hotfix'
+        required: false
         type: string
       commit-hash-branch:
-        description: 'The source branch to release and advance to the next snapshot (default: develop)'
+        description: 'Source branch (default: develop). A hotfix/ branch skips the snapshot bump and opens a PR into develop.'
         required: false
         default: develop
         type: string
@@ -42,7 +42,7 @@ jobs:
           git config --local user.name 'github-actions[bot]'
           git config --local user.email 'github-actions[bot]@users.noreply.github.com'
 
-      - name: Prepare release and next snapshot
+      - name: Prepare release commits
         id: prepare
         env:
           SOURCE_BRANCH: ${{ inputs.commit-hash-branch }}
@@ -54,8 +54,23 @@ jobs:
             echo "::error::The release source and target must be different branches."
             exit 1
           fi
-          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ || "$SNAPSHOT_VERSION" != *-SNAPSHOT ]]; then
-            echo "::error::Use a numeric release version and a next version ending in -SNAPSHOT."
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::Use a numeric release version."
+            exit 1
+          fi
+          hotfix=false
+          if [[ "$SOURCE_BRANCH" == hotfix/* ]]; then
+            hotfix=true
+            if [[ "$TARGET_BRANCH" == develop ]]; then
+              echo "::error::Use a release target other than develop for a hotfix."
+              exit 1
+            fi
+            if ! git show-ref --verify --quiet refs/remotes/origin/develop; then
+              echo "::error::The develop branch must exist for the hotfix back-merge pull request."
+              exit 1
+            fi
+          elif [[ "$SNAPSHOT_VERSION" != *-SNAPSHOT ]]; then
+            echo "::error::A regular release requires a next version ending in -SNAPSHOT."
             exit 1
           fi
 
@@ -78,17 +93,20 @@ jobs:
           release_sha=$(git rev-parse HEAD)
           git tag "$release_tag" "$release_sha"
 
-          mvn versions:set "-DnewVersion=$SNAPSHOT_VERSION" -DgenerateBackupPoms=false --quiet
-          git add -u -- ':(glob)**/pom.xml'
-          git commit -m "Set new snapshot version $SNAPSHOT_VERSION"
+          if [[ "$hotfix" != true ]]; then
+            mvn versions:set "-DnewVersion=$SNAPSHOT_VERSION" -DgenerateBackupPoms=false --quiet
+            git add -u -- ':(glob)**/pom.xml'
+            git commit -m "Set new snapshot version $SNAPSHOT_VERSION"
+          fi
 
           {
             echo "source-sha=$source_sha"
             echo "target-sha=$target_sha"
             echo "release-sha=$release_sha"
+            echo "hotfix=$hotfix"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Push release refs and next snapshot
+      - name: Push release refs
         env:
           SOURCE_BRANCH: ${{ inputs.commit-hash-branch }}
           TARGET_BRANCH: ${{ inputs.target-merge-branch }}
@@ -157,3 +175,19 @@ jobs:
           bodyFile: "releaselog.txt"
           tag: v${{ inputs.release-version }}
           draft: true
+
+      - name: Open and enable auto-merge for the hotfix back-merge PR
+        if: ${{ steps.prepare.outputs.hotfix == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.METIS_PERSONAL_ACCESS_TOKEN }}
+          TARGET_BRANCH: ${{ inputs.target-merge-branch }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+        run: |
+          pr_url=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --head "$TARGET_BRANCH" --base develop --limit 1 --json url --jq '.[0].url // empty')
+          if [[ -z "$pr_url" ]]; then
+            pr_url=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$TARGET_BRANCH" --base develop \
+              --title "Merge v$RELEASE_VERSION hotfix into develop" \
+              --body "Merge the released hotfix into develop using a merge commit. If the POM versions conflict, keep the current develop snapshot version and preserve the hotfix.")
+          fi
+          
